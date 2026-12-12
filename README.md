@@ -26,7 +26,7 @@ The addon's own `/joindate` replies are hidden from chat. Everything it learns i
 ## Install
 
 1. Install [Fabric](https://fabricmc.net) for Minecraft 26.1.2 and [Meteor Client](https://meteorclient.com).
-2. Build the jar (see [Building](#building)) and put `build/libs/constantiam-tab-2.1.0+26.1.2.jar` in your `mods` folder.
+2. Download `constantiam-tab-2.1.0+26.1.2.jar` from the [releases](../../releases/tag/v2.1.0+26.1.2) and put it in your `mods` folder.
 3. In game, open Meteor's GUI and switch on **Constantiam Tab** in the "Claude's Meteor Addons" category.
 
 The `.constantiam-tab` command shows the colour legend and how many players are saved.
