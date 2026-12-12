@@ -7,6 +7,9 @@
   "entrypoints": {
     "client": ["dev.constantiamtab.harness.Harness"]
   },
+  "mixins": [
+    "constantiamtab-harness.mixins.json"
+  ],
   "depends": {
     "constantiam-tab": "*"
   }

@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "package": "dev.constantiamtab.harness.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "ModulesMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
