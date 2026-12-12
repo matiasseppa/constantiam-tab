@@ -10,13 +10,13 @@ import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.orbit.EventHandler;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.util.ScreenshotRecorder;
-import net.minecraft.network.packet.c2s.play.CommandExecutionC2SPacket;
-import net.minecraft.network.packet.s2c.play.PlayerListS2CPacket;
-import net.minecraft.network.packet.s2c.play.PlayerRemoveS2CPacket;
-import net.minecraft.text.Text;
-import net.minecraft.world.GameMode;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
+import net.minecraft.world.level.GameType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,7 +51,7 @@ public class Harness implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
     }
 
-    private void tick(MinecraftClient mc) {
+    private void tick(Minecraft mc) {
         if (!subscribed) {
             MeteorClient.EVENT_BUS.subscribe(this);
             subscribed = true;
@@ -60,7 +60,7 @@ public class Harness implements ClientModInitializer {
         while (!replies.isEmpty()) {
             String line = replies.poll();
             if (line.equals("<tick>")) break;
-            mc.inGameHud.getChatHud().addMessage(Text.literal(line));
+            mc.gui.getChat().addServerSystemMessage(Component.literal(line));
         }
         if (!Files.exists(commands)) return;
         try {
@@ -74,7 +74,7 @@ public class Harness implements ClientModInitializer {
 
     @EventHandler
     private void onSend(PacketEvent.Send event) {
-        if (!(event.packet instanceof CommandExecutionC2SPacket(String command)) || !command.startsWith("joindate")) return;
+        if (!(event.packet instanceof ServerboundChatCommandPacket(String command)) || !command.startsWith("joindate")) return;
         event.cancel();
         long now = System.currentTimeMillis();
         long gap = now - lastCommand;
@@ -131,20 +131,20 @@ public class Harness implements ClientModInitializer {
         replies.add("---");
     }
 
-    private void addFakePlayers(MinecraftClient mc, String[] names) throws Exception {
-        PlayerListS2CPacket packet = new PlayerListS2CPacket(EnumSet.of(PlayerListS2CPacket.Action.ADD_PLAYER, PlayerListS2CPacket.Action.UPDATE_LISTED), List.of());
-        List<PlayerListS2CPacket.Entry> entries = new ArrayList<>();
+    private void addFakePlayers(Minecraft mc, String[] names) throws Exception {
+        ClientboundPlayerInfoUpdatePacket packet = new ClientboundPlayerInfoUpdatePacket(EnumSet.of(ClientboundPlayerInfoUpdatePacket.Action.ADD_PLAYER, ClientboundPlayerInfoUpdatePacket.Action.UPDATE_LISTED), List.of());
+        List<ClientboundPlayerInfoUpdatePacket.Entry> entries = new ArrayList<>();
         for (String name : names) {
             UUID id = UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8));
-            entries.add(new PlayerListS2CPacket.Entry(id, new GameProfile(id, name), true, 50, GameMode.SURVIVAL, null, true, 0, null));
+            entries.add(new ClientboundPlayerInfoUpdatePacket.Entry(id, new GameProfile(id, name), true, 50, GameType.SURVIVAL, null, true, 0, null));
         }
-        Field field = PlayerListS2CPacket.class.getDeclaredField("entries");
+        Field field = ClientboundPlayerInfoUpdatePacket.class.getDeclaredField("entries");
         field.setAccessible(true);
         field.set(packet, entries);
-        mc.getNetworkHandler().onPlayerList(packet);
+        mc.getConnection().handlePlayerInfoUpdate(packet);
     }
 
-    private void run(MinecraftClient mc, String line) throws Exception {
+    private void run(Minecraft mc, String line) throws Exception {
         LOG.info("[HARNESS] > {}", line);
         String[] parts = line.split(" ", 2);
         Module module = Modules.get().get(ConstantiamTab.class);
@@ -166,7 +166,7 @@ public class Harness implements ClientModInitializer {
             case "leave" -> {
                 List<UUID> ids = new ArrayList<>();
                 for (String name : parts[1].split(" ")) ids.add(UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8)));
-                mc.getNetworkHandler().onPlayerRemove(new PlayerRemoveS2CPacket(ids));
+                mc.getConnection().handlePlayerInfoRemove(new ClientboundPlayerInfoRemovePacket(ids));
             }
             case "mode" -> {
                 mode = parts[1];
@@ -182,8 +182,16 @@ public class Harness implements ClientModInitializer {
                 String[] args = parts[1].split(" ");
                 module.settings.get(args[0]).parse(args[1]);
             }
-            case "tab" -> mc.options.playerListKey.setPressed(parts[1].equals("1"));
-            case "manual" -> mc.getNetworkHandler().sendChatCommand("joindate " + parts[1]);
+            case "refetch" -> ((ConstantiamTab) module).refetchFriends();
+            // What Meteor posts on disconnect, without actually leaving the test server
+            case "newsession" -> {
+                MeteorClient.EVENT_BUS.post(meteordevelopment.meteorclient.events.game.GameLeftEvent.get());
+                MeteorClient.EVENT_BUS.post(meteordevelopment.meteorclient.events.game.GameJoinedEvent.get());
+            }
+            case "leftlog" -> LOG.info("[HARNESS] tab with left: {}", ConstantiamTab.withLeftPlayers(List.of()).stream()
+                .map(entry -> entry.getProfile().name()).toList());
+            case "tab" -> mc.options.keyPlayerList.setDown(parts[1].equals("1"));
+            case "manual" -> mc.getConnection().sendCommand("joindate " + parts[1]);
             case "foreign" -> {
                 replies.add("---");
                 replies.add("Player: " + parts[1]);
@@ -194,11 +202,11 @@ public class Harness implements ClientModInitializer {
             }
             case "chatlog" -> {
                 LOG.info("[HARNESS] chat history follows");
-                mc.inGameHud.getChatHud().getMessageHistory().forEach(sent -> LOG.info("[HARNESS]  sent: {}", sent));
+                mc.gui.getChat().getRecentChat().forEach(sent -> LOG.info("[HARNESS]  sent: {}", sent));
             }
-            case "shot" -> ScreenshotRecorder.saveScreenshot(mc.runDirectory, parts[1] + ".png", mc.getFramebuffer(), 1, text -> LOG.info("[HARNESS] {}", text.getString()));
+            case "shot" -> Screenshot.grab(mc.gameDirectory, parts[1] + ".png", mc.getMainRenderTarget(), 1, text -> LOG.info("[HARNESS] {}", text.getString()));
             case "status" -> LOG.info("[HARNESS] status active={} cached={} commands={} listed={} info={}",
-                module.isActive(), JoinYearCache.size(), seen.size(), mc.getNetworkHandler().getPlayerList().size(), module.getInfoString());
+                module.isActive(), JoinYearCache.size(), seen.size(), mc.getConnection().getOnlinePlayers().size(), module.getInfoString());
             default -> LOG.warn("[HARNESS] unknown command {}", parts[0]);
         }
     }

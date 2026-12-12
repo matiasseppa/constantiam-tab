@@ -14,13 +14,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.PriorityQueue;
-import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -181,20 +176,6 @@ public final class JoinYearCache {
         if (name != null) entry.name = name;
         entry.lastOnline = time;
         dirty = true;
-    }
-
-    /** The saved players not in {@code online}, last online most recently first, at most {@code max} of them. */
-    public static List<Left> recentlyLeft(Set<UUID> online, int max) {
-        PriorityQueue<Left> newest = new PriorityQueue<>(Comparator.comparingLong(Left::lastOnline));
-        for (Map.Entry<UUID, Entry> saved : load().entrySet()) {
-            Entry entry = saved.getValue();
-            if (entry.lastOnline == null || entry.name == null || online.contains(saved.getKey())) continue;
-            newest.add(new Left(saved.getKey(), entry.name, entry.lastOnline));
-            if (newest.size() > max) newest.poll();
-        }
-        List<Left> left = new ArrayList<>(newest);
-        left.sort(Comparator.comparingLong(Left::lastOnline).reversed());
-        return left;
     }
 
     public static void saveIfChanged() {

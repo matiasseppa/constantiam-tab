@@ -10,11 +10,12 @@ import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.game.ReceiveMessageEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.gui.GuiTheme;
+import meteordevelopment.meteorclient.gui.widgets.WWidget;
+import meteordevelopment.meteorclient.gui.widgets.pressable.WButton;
 import meteordevelopment.meteorclient.settings.BoolSetting;
 import meteordevelopment.meteorclient.systems.config.Config;
 import meteordevelopment.meteorclient.systems.modules.render.BetterTab;
-import net.minecraft.client.font.TextRenderer;
-import net.minecraft.client.gui.DrawContext;
 import meteordevelopment.meteorclient.settings.DoubleSetting;
 import meteordevelopment.meteorclient.settings.EnumSetting;
 import meteordevelopment.meteorclient.settings.IntSetting;
@@ -26,12 +27,14 @@ import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.orbit.EventPriority;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.network.PlayerListEntry;
-import net.minecraft.client.network.ServerInfo;
-import net.minecraft.network.packet.s2c.common.DisconnectS2CPacket;
-import net.minecraft.text.MutableText;
-import net.minecraft.text.Text;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.multiplayer.PlayerInfo;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.network.protocol.common.ClientboundDisconnectPacket;
 import org.slf4j.Logger;
 
 import java.util.ArrayList;
@@ -40,6 +43,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -183,7 +187,7 @@ public class ConstantiamTab extends Module {
 
     private final Setting<Boolean> showLeft = sgLeft.add(new BoolSetting.Builder()
         .name("show-left-players")
-        .description("Lists other players who have left at the end of the tab list, dimmed, with how long ago they were last seen. Only uses what this client saw; nobody is looked up for this.")
+        .description("Lists other players who left while you were on the server this session, dimmed, with how long ago they left. Cleared when you leave the server; nobody is looked up for this.")
         .defaultValue(true)
         .build()
     );
@@ -238,17 +242,22 @@ public class ConstantiamTab extends Module {
     private String firstSeen;
     private String playTime;
     private long lastAccepted;
-    private Text header;
+    private Component header;
     private long headerSince;
     private boolean reemitting;
 
     // Who was in the tab list last tick, to notice who leaves
-    private final Map<UUID, PlayerListEntry> online = new HashMap<>();
+    private final Map<UUID, PlayerInfo> online = new HashMap<>();
     // Tab entries of players who left, kept so their skins stay loaded, or made for players seen in earlier sessions
-    private final Map<UUID, PlayerListEntry> leftEntryCache = new HashMap<>();
-    private List<PlayerListEntry> leftEntries = List.of();
-    private final Set<PlayerListEntry> leftSet = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<UUID, PlayerInfo> leftEntryCache = new HashMap<>();
+    private List<PlayerInfo> leftEntries = List.of();
+    private final Set<PlayerInfo> leftSet = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<UUID, Long> leftSince = new HashMap<>();
+    // Players seen leaving since joining the server; the only ones listed as left, so earlier sessions' leftovers never show
+    private final Map<UUID, JoinYearCache.Left> sessionLeft = new HashMap<>();
+    // Friends (lower case names) queued by the refetch button, looked up before anyone else
+    private final Set<String> refetch = new LinkedHashSet<>();
+    private int refetchCount;
     /** One line of the statistics table. */
     private record StatRow(String label, int color, String count, String share) {
     }
@@ -263,7 +272,7 @@ public class ConstantiamTab extends Module {
     private Long lastSeen;
     private long nextSeenSave;
     private long nextTabRefresh;
-    private PlayerListEntry drawing;
+    private PlayerInfo drawing;
 
     private long nextLookup;
     private double backoff = 1;
@@ -286,31 +295,31 @@ public class ConstantiamTab extends Module {
     }
 
     /** The name to draw in the tab list, with the player's year and play time in front while the module is running. */
-    public static Text decorate(PlayerListEntry entry, Text name) {
+    public static Component decorate(PlayerInfo entry, Component name) {
         ConstantiamTab module = running();
         if (module == null) return name;
         boolean left = module.leftSet.contains(entry);
 
         UUID id = entry.getProfile().id();
         Long leftAt = left ? module.leftSince.get(id) : null;
-        MutableText line = Text.empty();
+        MutableComponent line = Component.empty();
         if (module.showJoinYear.get()) {
             Integer year = JoinYearCache.get(id);
-            line.append(Text.literal(year == null ? "----" : String.valueOf(year)).withColor(dim(year == null ? YearColors.UNKNOWN : YearColors.of(year), left)));
+            line.append(Component.literal(year == null ? "----" : String.valueOf(year)).withColor(dim(year == null ? YearColors.UNKNOWN : YearColors.of(year), left)));
             line.append(" ");
         }
         if (module.showPlayTime.get()) {
             Integer minutes = JoinYearCache.playMinutes(id);
             int days = minutes == null ? 0 : minutes / (24 * 60);
             line.append(minutes == null
-                ? Text.literal("--d").withColor(dim(YearColors.UNKNOWN, left))
-                : Text.literal(days + "d").withColor(dim(YearColors.ofDays(days), left)));
+                ? Component.literal("--d").withColor(dim(YearColors.UNKNOWN, left))
+                : Component.literal(days + "d").withColor(dim(YearColors.ofDays(days), left)));
             line.append(" ");
         }
         if (!left) return line.append(name);
         int nameColor = Friends.get().isFriend(entry) ? dim(Config.get().friendColor.get().getPacked() & 0xFFFFFF, true) : LEFT_NAME;
-        return line.append(Text.literal(entry.getProfile().name()).withColor(nameColor))
-            .append(Text.literal(" " + (leftAt != null ? ago(System.currentTimeMillis() - leftAt) : JoinYearCache.isNotFound(id) ? "never joined" : "not seen")).withColor(LEFT_AGO));
+        return line.append(Component.literal(entry.getProfile().name()).withColor(nameColor))
+            .append(Component.literal(" " + (leftAt != null ? ago(System.currentTimeMillis() - leftAt) : JoinYearCache.isNotFound(id) ? "never joined" : "not seen")).withColor(LEFT_AGO));
     }
 
     /** How the tab list is laid out: rows per column, columns, one column's width, and the scale everything is drawn at. */
@@ -351,30 +360,30 @@ public class ConstantiamTab extends Module {
     }
 
     /** The tab list's entries with the players who have left added at the end, after the sort and the length cut. */
-    public static List<PlayerListEntry> withLeftPlayers(List<PlayerListEntry> entries) {
+    public static List<PlayerInfo> withLeftPlayers(List<PlayerInfo> entries) {
         ConstantiamTab module = running();
         if (module == null || module.leftEntries.isEmpty()) return entries;
         Set<UUID> shown = new HashSet<>();
         Set<String> names = new HashSet<>();
-        for (PlayerListEntry entry : entries) {
+        for (PlayerInfo entry : entries) {
             shown.add(entry.getProfile().id());
             names.add(entry.getProfile().name().toLowerCase(Locale.ROOT));
         }
-        List<PlayerListEntry> all = new ArrayList<>(entries);
+        List<PlayerInfo> all = new ArrayList<>(entries);
         // Someone may have come back since the last refresh
-        for (PlayerListEntry entry : module.leftEntries) {
+        for (PlayerInfo entry : module.leftEntries) {
             if (!shown.contains(entry.getProfile().id()) && !names.contains(entry.getProfile().name().toLowerCase(Locale.ROOT))) all.add(entry);
         }
         return all;
     }
 
-    public static boolean isLeft(PlayerListEntry entry) {
+    public static boolean isLeft(PlayerInfo entry) {
         ConstantiamTab module = running();
         return module != null && module.leftSet.contains(entry);
     }
 
     /** Remembers which entry's head is drawn next, see headColor. */
-    public static void drawingHead(PlayerListEntry entry) {
+    public static void drawingHead(PlayerInfo entry) {
         ConstantiamTab module = running();
         if (module != null) module.drawing = entry;
     }
@@ -400,10 +409,10 @@ public class ConstantiamTab extends Module {
      * Draws the statistics panel with its left edge at x, beside the player rows that span top to bottom. The years are
      * stacked one per line and the panel is scaled down to the rows' height, though never below half size.
      */
-    public static void drawStatsPanel(DrawContext context, int x, int top, int bottom) {
+    public static void drawStatsPanel(GuiGraphicsExtractor context, int x, int top, int bottom) {
         ConstantiamTab module = running();
         if (module == null || !module.yearStats.get() || module.statRows.isEmpty() || bottom <= top) return;
-        TextRenderer font = MinecraftClient.getInstance().textRenderer;
+        Font font = Minecraft.getInstance().font;
         int lines = 2 + module.statRows.size();
         int naturalHeight = lines * 10 + 4;
         float scale = Math.max(0.5f, Math.min(1, (bottom - top) / (float) naturalHeight));
@@ -411,21 +420,21 @@ public class ConstantiamTab extends Module {
         int height = Math.max(bottom - top, Math.round(naturalHeight * scale));
 
         context.fill(x, top, x + width, top + height, 0x80000000);
-        context.getMatrices().pushMatrix();
-        context.getMatrices().translate(x + 3 * scale, top + 2 * scale);
-        context.getMatrices().scale(scale, scale);
+        context.pose().pushMatrix();
+        context.pose().translate(x + 3 * scale, top + 2 * scale);
+        context.pose().scale(scale, scale);
         int inner = module.statWidth;
-        context.drawTextWithShadow(font, module.statTitle, (inner - font.getWidth(module.statTitle)) / 2, 0, 0xFFAAAAAA);
-        context.drawTextWithShadow(font, module.statSubtitle, (inner - font.getWidth(module.statSubtitle)) / 2, 10, 0xFF777777);
+        context.text(font, module.statTitle, (inner - font.width(module.statTitle)) / 2, 0, 0xFFAAAAAA);
+        context.text(font, module.statSubtitle, (inner - font.width(module.statSubtitle)) / 2, 10, 0xFF777777);
         for (int i = 0; i < module.statRows.size(); i++) {
             StatRow row = module.statRows.get(i);
             int y = 22 + i * 10;
-            context.drawTextWithShadow(font, row.label(), 0, y, 0xFF000000 | row.color());
+            context.text(font, row.label(), 0, y, 0xFF000000 | row.color());
             int countRight = module.statLabelWidth + 6 + module.statCountWidth;
-            context.drawTextWithShadow(font, row.count(), countRight - font.getWidth(row.count()), y, 0xFFE0E0E0);
-            context.drawTextWithShadow(font, row.share(), inner - font.getWidth(row.share()), y, 0xFF9A9A9A);
+            context.text(font, row.count(), countRight - font.width(row.count()), y, 0xFFE0E0E0);
+            context.text(font, row.share(), inner - font.width(row.share()), y, 0xFF9A9A9A);
         }
-        context.getMatrices().popMatrix();
+        context.pose().popMatrix();
     }
 
     private static int dim(int color, boolean left) {
@@ -445,14 +454,14 @@ public class ConstantiamTab extends Module {
     }
 
     /** The tab list's order: the chosen sort first, then the server's own order for ties and unknown players. */
-    public static Comparator<PlayerListEntry> sorting(Comparator<PlayerListEntry> serverOrder) {
+    public static Comparator<PlayerInfo> sorting(Comparator<PlayerInfo> serverOrder) {
         ConstantiamTab module = running();
         if (module == null || !module.sort.get()) return serverOrder;
 
         boolean year = module.showJoinYear.get(), time = module.showPlayTime.get();
         if (!year && !time) return serverOrder;
         SortBy by = year ? SortBy.JoinDate : SortBy.PlayTime;
-        Comparator<PlayerListEntry> known = switch (by) {
+        Comparator<PlayerInfo> known = switch (by) {
             case JoinDate -> Comparator.comparing(entry -> JoinYearCache.firstSeenKey(entry.getProfile().id()),
                 Comparator.nullsLast(module.joinOrder.get() == SortOrder.Ascending ? Comparator.<String>naturalOrder() : Comparator.<String>reverseOrder()));
             case PlayTime -> Comparator.comparing(entry -> JoinYearCache.playMinutes(entry.getProfile().id()),
@@ -462,9 +471,52 @@ public class ConstantiamTab extends Module {
     }
 
     @Override
+    public WWidget getWidget(GuiTheme theme) {
+        WButton button = theme.button("Refetch friends' last seen");
+        button.action = this::refetchFriends;
+        return button;
+    }
+
+    /** Asks /joindate again about every offline friend, ahead of everyone else, for fresh last seen and play time. */
+    public void refetchFriends() {
+        refetch.clear();
+        for (Friend friend : Friends.get()) {
+            if (friend.name == null || !JoinDateReply.isValidName(friend.name)) continue;
+            String name = friend.name.toLowerCase(Locale.ROOT);
+            refetch.add(name);
+            friendsChecked.remove(name);
+        }
+        refetchCount = 0;
+        if (refetch.isEmpty()) {
+            info("You have no Meteor friends to refetch.");
+            return;
+        }
+        long seconds = Math.round(refetch.size() * delay() / 1000.0);
+        if (!isActive() || !onServer() || mc.getConnection() == null)
+            info("Refetching %d friends once you're on Constantiam with this module on (about %ds).", refetch.size(), seconds);
+        else info("Refetching last seen for %d friends, about %ds.", refetch.size(), seconds);
+    }
+
+    /** The next queued friend who is offline, or null; online friends are dropped from the queue since the tab shows them. */
+    private Friend nextRefetch() {
+        while (!refetch.isEmpty()) {
+            String name = refetch.iterator().next();
+            refetch.remove(name);
+            Friend friend = Friends.get().get(name);
+            if (friend == null || isOnline(friend)) continue;
+            UUID id = friendId(friend);
+            // A friend skipped after no reply gets another chance, since the user asked
+            failed.remove(id);
+            attempts.remove(id);
+            return friend;
+        }
+        return null;
+    }
+
+    @Override
     public String getInfoString() {
-        if (mc.getNetworkHandler() == null || !onServer()) return null;
-        long left = mc.getNetworkHandler().getPlayerList().stream().filter(this::needsLookup).count();
+        if (mc.getConnection() == null || !onServer()) return null;
+        long left = mc.getConnection().getOnlinePlayers().stream().filter(this::needsLookup).count();
         return left > 0 ? String.valueOf(left) : null;
     }
 
@@ -495,6 +547,13 @@ public class ConstantiamTab extends Module {
         failed.clear();
         friendsChecked.clear();
         noReplies = 0;
+        // Left players are per session: the next session starts with none, rather than old ones with stale times
+        sessionLeft.clear();
+        leftEntryCache.clear();
+        leftEntries = List.of();
+        leftSet.clear();
+        leftSince.clear();
+        nextTabRefresh = 0;
     }
 
     @EventHandler
@@ -515,10 +574,22 @@ public class ConstantiamTab extends Module {
             return;
         }
 
-        if (now < nextLookup || mc.player == null || mc.getNetworkHandler() == null || !onServer()) return;
+        if (now < nextLookup || mc.player == null || mc.getConnection() == null || !onServer()) return;
 
-        PlayerListEntry next = null, refresh = null;
-        for (PlayerListEntry entry : mc.getNetworkHandler().getPlayerList()) {
+        if (refetchCount > 0 && refetch.isEmpty()) {
+            info("Refetched last seen for %d offline friends.", refetchCount);
+            refetchCount = 0;
+        }
+        Friend queued = nextRefetch();
+        if (queued != null) {
+            refetchCount++;
+            lookUp(friendId(queued), queued.name, now);
+            pendingFriend = true;
+            return;
+        }
+
+        PlayerInfo next = null, refresh = null;
+        for (PlayerInfo entry : mc.getConnection().getOnlinePlayers()) {
             JoinYearCache.updateName(entry.getProfile().id(), entry.getProfile().name());
             if (next == null && needsLookup(entry)) next = entry;
             if (refresh == null && needsRefresh(entry)) refresh = entry;
@@ -599,7 +670,7 @@ public class ConstantiamTab extends Module {
 
     @EventHandler
     private void onPacket(PacketEvent.Receive event) {
-        if (!(event.packet instanceof DisconnectS2CPacket(Text reason))) return;
+        if (!(event.packet instanceof ClientboundDisconnectPacket(Component reason))) return;
         if (reason.getString().toLowerCase(Locale.ROOT).contains("spam")) {
             interval.set(Math.min(interval.get() * 2, 60));
             LOG.warn("[ConstantiamTab] Kicked for spam, interval is now {}s: {}", interval.get(), reason.getString());
@@ -608,24 +679,25 @@ public class ConstantiamTab extends Module {
 
     private boolean onServer() {
         if (!onlyConstantiam.get()) return true;
-        ServerInfo server = MinecraftClient.getInstance().getCurrentServerEntry();
+        ServerData server = Minecraft.getInstance().getCurrentServer();
         if (server == null) return false;
-        String address = server.address.toLowerCase(Locale.ROOT);
+        String address = server.ip.toLowerCase(Locale.ROOT);
         return address.equals(SERVER) || address.startsWith(SERVER + ":") || address.contains("." + SERVER);
     }
 
     /** Notes who leaves, keeps everyone's last online time saved, and rebuilds the left players and statistics. */
     private void trackPresence(long now) {
-        if (mc.getNetworkHandler() == null || !onServer()) return;
+        if (mc.getConnection() == null || !onServer()) return;
 
-        Map<UUID, PlayerListEntry> current = new HashMap<>();
-        for (PlayerListEntry entry : mc.getNetworkHandler().getListedPlayerListEntries()) {
+        Map<UUID, PlayerInfo> current = new HashMap<>();
+        for (PlayerInfo entry : mc.getConnection().getListedOnlinePlayers()) {
             if (JoinDateReply.isValidName(entry.getProfile().name())) current.put(entry.getProfile().id(), entry);
         }
-        for (Map.Entry<UUID, PlayerListEntry> before : online.entrySet()) {
+        for (Map.Entry<UUID, PlayerInfo> before : online.entrySet()) {
             if (current.containsKey(before.getKey())) continue;
             JoinYearCache.seen(before.getKey(), before.getValue().getProfile().name(), now);
             leftEntryCache.put(before.getKey(), before.getValue());
+            sessionLeft.put(before.getKey(), new JoinYearCache.Left(before.getKey(), before.getValue().getProfile().name(), now));
             nextTabRefresh = 0;
         }
         online.clear();
@@ -634,7 +706,7 @@ public class ConstantiamTab extends Module {
         // Now and then rather than every tick, so a crash loses at most a minute of last online times
         if (now >= nextSeenSave) {
             nextSeenSave = now + 60000;
-            for (PlayerListEntry entry : current.values()) JoinYearCache.seen(entry.getProfile().id(), entry.getProfile().name(), now);
+            for (PlayerInfo entry : current.values()) JoinYearCache.seen(entry.getProfile().id(), entry.getProfile().name(), now);
         }
         JoinYearCache.saveIfChanged();
 
@@ -645,7 +717,7 @@ public class ConstantiamTab extends Module {
     }
 
     private void refreshLeft() {
-        List<PlayerListEntry> entries = new ArrayList<>();
+        List<PlayerInfo> entries = new ArrayList<>();
         leftSet.clear();
         leftSince.clear();
         if (showLeft.get() || showFriends.get()) {
@@ -664,7 +736,10 @@ public class ConstantiamTab extends Module {
                 for (JoinYearCache.Left left : chosen.values()) names.add(left.name().toLowerCase(Locale.ROOT));
                 // Max left players counts only these; friends already listed above don't use up the limit
                 int others = 0;
-                for (JoinYearCache.Left left : JoinYearCache.recentlyLeft(online.keySet(), maxLeft.get() + chosen.size())) {
+                List<JoinYearCache.Left> recent = new ArrayList<>(sessionLeft.values());
+                recent.sort(Comparator.comparingLong(JoinYearCache.Left::lastOnline).reversed());
+                for (JoinYearCache.Left left : recent) {
+                    if (online.containsKey(left.id())) continue;
                     if (others >= maxLeft.get()) break;
                     if (names.add(left.name().toLowerCase(Locale.ROOT)) && chosen.putIfAbsent(left.id(), left) == null) others++;
                 }
@@ -672,7 +747,7 @@ public class ConstantiamTab extends Module {
             List<JoinYearCache.Left> ordered = new ArrayList<>(chosen.values());
             ordered.sort(Comparator.comparing(JoinYearCache.Left::lastOnline, Comparator.nullsLast(Comparator.<Long>reverseOrder())));
             for (JoinYearCache.Left left : ordered) {
-                PlayerListEntry entry = leftEntryCache.computeIfAbsent(left.id(), id -> new PlayerListEntry(new GameProfile(id, left.name()), false));
+                PlayerInfo entry = leftEntryCache.computeIfAbsent(left.id(), id -> new PlayerInfo(new GameProfile(id, left.name()), false));
                 entries.add(entry);
                 leftSet.add(entry);
                 if (left.lastOnline() != null) leftSince.put(left.id(), left.lastOnline());
@@ -719,14 +794,14 @@ public class ConstantiamTab extends Module {
                 String.valueOf(count.getValue()), String.format(Locale.ROOT, "%.1f%%", count.getValue() * 100.0 / total)));
         }
 
-        TextRenderer font = mc.textRenderer;
+        Font font = mc.font;
         statLabelWidth = statCountWidth = statShareWidth = 0;
         for (StatRow row : rows) {
-            statLabelWidth = Math.max(statLabelWidth, font.getWidth(row.label()));
-            statCountWidth = Math.max(statCountWidth, font.getWidth(row.count()));
-            statShareWidth = Math.max(statShareWidth, font.getWidth(row.share()));
+            statLabelWidth = Math.max(statLabelWidth, font.width(row.label()));
+            statCountWidth = Math.max(statCountWidth, font.width(row.count()));
+            statShareWidth = Math.max(statShareWidth, font.width(row.share()));
         }
-        statWidth = Math.max(Math.max(font.getWidth(title), font.getWidth(subtitle)), statLabelWidth + 6 + statCountWidth + 6 + statShareWidth);
+        statWidth = Math.max(Math.max(font.width(title), font.width(subtitle)), statLabelWidth + 6 + statCountWidth + 6 + statShareWidth);
         statTitle = title;
         statSubtitle = subtitle;
         statRows = rows;
@@ -735,7 +810,7 @@ public class ConstantiamTab extends Module {
     /** Everyone still in the tab list was online until now. Used when leaving, so they don't keep an old time. */
     private void markAllSeen() {
         long now = System.currentTimeMillis();
-        for (Map.Entry<UUID, PlayerListEntry> entry : online.entrySet()) {
+        for (Map.Entry<UUID, PlayerInfo> entry : online.entrySet()) {
             JoinYearCache.seen(entry.getKey(), entry.getValue().getProfile().name(), now);
             leftEntryCache.put(entry.getKey(), entry.getValue());
         }
@@ -745,12 +820,12 @@ public class ConstantiamTab extends Module {
         nextTabRefresh = 0;
     }
 
-    private boolean needsLookup(PlayerListEntry entry) {
+    private boolean needsLookup(PlayerInfo entry) {
         UUID id = entry.getProfile().id();
         return !failed.contains(id) && !JoinYearCache.isComplete(id) && JoinDateReply.isValidName(entry.getProfile().name());
     }
 
-    private boolean needsRefresh(PlayerListEntry entry) {
+    private boolean needsRefresh(PlayerInfo entry) {
         UUID id = entry.getProfile().id();
         return refreshPlayTime.get() && !failed.contains(id) && JoinYearCache.isComplete(id) && JoinYearCache.isStale(id);
     }
@@ -763,7 +838,7 @@ public class ConstantiamTab extends Module {
         firstSeen = null;
         playTime = null;
         nextLookup = now + delay();
-        mc.getNetworkHandler().sendChatCommand("joindate " + pendingName);
+        mc.getConnection().sendCommand("joindate " + pendingName);
     }
 
     private void finishLookup() {
@@ -843,10 +918,10 @@ public class ConstantiamTab extends Module {
     /** Puts back a held "---" line that no reply followed. Only safe outside the chat event, see onMessage. */
     private void releaseHeader() {
         if (header == null) return;
-        Text line = header;
+        Component line = header;
         header = null;
         reemitting = true;
-        mc.inGameHud.getChatHud().addMessage(line);
+        mc.gui.getChat().addServerSystemMessage(line);
         reemitting = false;
     }
 
@@ -878,7 +953,7 @@ public class ConstantiamTab extends Module {
     }
 
     private boolean isOnline(Friend friend) {
-        for (PlayerListEntry entry : online.values()) {
+        for (PlayerInfo entry : online.values()) {
             if (entry.getProfile().name().equalsIgnoreCase(friend.name)) return true;
         }
         return false;
